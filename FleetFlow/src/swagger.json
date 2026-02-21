@@ -1,0 +1,74 @@
+{
+    "openapi": "3.0.0",
+    "info": {
+        "title": "FleetFlow API",
+        "version": "1.0.0",
+        "description": "API documentation for the FleetFlow Modular Fleet & Logistics Management System"
+    },
+    "servers": [
+        {
+            "url": "http://localhost:3000/api",
+            "description": "Development Server"
+        }
+    ],
+    "components": {
+        "securitySchemes": {
+            "bearerAuth": {
+                "type": "http",
+                "scheme": "bearer",
+                "bearerFormat": "JWT"
+            }
+        }
+    },
+    "security": [
+        {
+            "bearerAuth": []
+        }
+    ],
+    "paths": {
+        "/auth/login": {
+            "post": {
+                "summary": "Login to the system",
+                "tags": [
+                    "Auth"
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "email": {
+                                        "type": "string"
+                                    },
+                                    "password": {
+                                        "type": "string"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Successful login"
+                    }
+                }
+            }
+        },
+        "/vehicles": {
+            "get": {
+                "summary": "Get all vehicles",
+                "tags": [
+                    "Vehicles"
+                ],
+                "responses": {
+                    "200": {
+                        "description": "List of vehicles"
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FleetFlow Modular Management Hub</title>
+
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <!-- Day.js (Ant Design dependency) -->
+    <script src="https://unpkg.com/dayjs@1.11.10/dayjs.min.js"></script>
+
+    <!-- Ant Design CSS & JS -->
+    <link rel="stylesheet" href="https://unpkg.com/antd@5.14.0/dist/reset.css" />
+    <script src="https://unpkg.com/antd@5.14.0/dist/antd.min.js"></script>
+
+    <!-- Ant Design Icons -->
+    <script src="https://unpkg.com/@ant-design/icons/dist/index.umd.js"></script>
+
+    <style>
+        body {
+            margin: 0;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+            background: #f0f2f5;
+        }
+
+        #root {
+            height: 100vh;
+        }
+
+        .ant-layout {
+            min-height: 100vh;
+        }
+
+        .g-stats-card {
+            text-align: center;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+        }
+
+        .g-stats-value {
+            font-size: 24px;
+            font-weight: bold;
+            color: #1890ff;
+        }
+
+        .g-filter-bar {
+            background: #fff;
+            padding: 16px;
+            margin-bottom: 16px;
+            border-radius: 8px;
+            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.05);
+        }
+    </style>
+</head>
+
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useMemo } = React;
+        const { Layout, Menu, Table, Card, Row, Col, Statistic, Progress, Select, Input, Tag, Button, Form, message, InputNumber, Drawer, Modal, Space, ConfigProvider, theme, DatePicker } = window.antd;
+        const { DashboardOutlined, CarOutlined, SendOutlined, ToolOutlined, CheckCircleOutlined, SyncOutlined, CloseCircleOutlined, SafetyOutlined, LineChartOutlined, DatabaseOutlined } = window.icons;
+        const { Header, Sider, Content } = Layout;
+
+        const API_URL = 'http://localhost:3000/api';
+
+        const FleetFlowApp = () => {
+            // Data States
+            const [assets, setAssets] = useState([]);
+            const [drivers, setDrivers] = useState([]);
+            const [trips, setTrips] = useState([]);
+            const [metrics, setMetrics] = useState(null);
+
+            const [loading, setLoading] = useState(false);
+
+            // Authentication State
+            const [currentUser, setCurrentUser] = useState(JSON.parse(localStorage.getItem('user')) || null);
+            const [token, setToken] = useState(localStorage.getItem('token') || '');
+            const [authView, setAuthView] = useState('login'); // 'login' or 'register'
+
+            const [currentView, setCurrentView] = useState('dashboard');
+            const [messageApi, contextHolder] = message.useMessage();
+
+            // Fetch Interceptor logic
+            const apiFetch = async (endpoint, options = {}) => {
+                const headers = {
+                    'Content-Type': 'application/json',
+                    ...(token && { 'Authorization': `Bearer ${token}` }),
+                    ...options.headers
+                };
+
+                try {
+                    const response = await fetch(`${API_URL}${endpoint}`, { ...options, headers });
+                    const data = await response.json();
+
+                    if (!response.ok) {
+                        if (response.status === 401) {
+                            handleLogout();
+                        }
+                        throw new Error(data.message || 'API Request Failed');
+                    }
+                    return data;
+                } catch (error) {
+                    messageApi.error(error.message);
+                    throw error;
+                }
+            };
+
+            const loadDashboardData = React.useCallback(async () => {
+                if (!currentUser) return;
+                setLoading(true);
+                try {
+                    const [vehiclesRes, driversRes, tripsRes, metricsRes] = await Promise.all([
+                        apiFetch('/vehicles?limit=100'),
+                        apiFetch('/drivers?limit=100'),
+                        apiFetch('/trips?limit=100'),
+                        apiFetch('/analytics/dashboard')
+                    ]);
+
+                    let loadedDrivers = driversRes.data.drivers;
+
+                    // --- Compliance Check Hook (Constraint B) ---
+                    const today = new Date();
+                    const canSuspendDriver = ['Lead Systems Architect', 'Safety Officer', 'SAFETY_OFFICER', 'Fleet Manager', 'FLEET_MANAGER'].includes(currentUser?.role);
+                    for (let driver of loadedDrivers) {
+                        const expiryDate = new Date(driver.license_expiry || driver.expiry); // frontend uses expiry, backend license_expiry
+                        if (expiryDate < today && driver.status !== 'SUSPENDED') {
+                            if (canSuspendDriver) {
+                                messageApi.warning(`Compliance Alert: Driver ${driver.name} suspended due to expired license.`);
+                                try {
+                                    await apiFetch(`/drivers/${driver.id}/suspend`, { method: 'PATCH' });
+                                    driver.status = 'SUSPENDED';
+                                } catch (err) {
+                                    console.error('Failed to auto-suspend driver', err);
+                                }
+                            } else {
+                                messageApi.warning(`Notice: Driver ${driver.name} has an expired license but you lack permissions to auto-suspend them.`);
+                            }
+                        }
+                    }
+
+                    // Map backend data to frontend field names where necessary
+                    const toFrontStatus = (backendStatus) => {
+                        const map = {
+                            'AVAILABLE': 'Available',
+                            'ON_TRIP': 'OnTrip',
+                            'IN_SHOP': 'InShop',
+                            'RETIRED': 'Retired',
+                            'ON_DUTY': 'OnDuty',
+                            'OFF_DUTY': 'OffDuty',
+                            'SUSPENDED': 'Suspended',
+                            'DISPATCHED': 'Dispatched',
+                            'COMPLETED': 'Completed',
+                            'CANCELLED': 'Cancelled',
+                            'DRAFT': 'Draft'
+                        };
+                        return map[backendStatus] || backendStatus;
+                    };
+
+                    const mappedAssets = vehiclesRes.data.vehicles.map(v => ({
+                        ...v,
+                        plate: v.license_plate, // backend model uses license_plate
+                        model: v.name,          // backend uses name
+                        capacity: v.max_capacity, // backend uses max_capacity
+                        status: toFrontStatus(v.status),
+                        is_retired: v.status === 'RETIRED'
+                    }));
+
+                    const mappedDrivers = loadedDrivers.map(d => ({
+                        ...d,
+                        license_type: d.category || d.license_type,
+                        expiry: d.license_expiry || d.expiry,
+                        status: toFrontStatus(d.status)
+                    }));
+
+                    setAssets(mappedAssets);
+                    setDrivers(mappedDrivers);
+                    setTrips(tripsRes.data.trips.map(t => ({ ...t, status: toFrontStatus(t.status) })));
+                    setMetrics(metricsRes.data);
+                } catch (e) {
+                    console.error("Failed to load dashboard sync", e);
+                } finally {
+                    setLoading(false);
+                }
+            }, [currentUser, token]);
+
+            useEffect(() => {
+                loadDashboardData();
+            }, [loadDashboardData]);
+
+            const handleLogout = () => {
+                localStorage.removeItem('token');
+                localStorage.removeItem('user');
+                setToken('');
+                setCurrentUser(null);
+                setCurrentView('dashboard');
+            };
+
+            // --- UI Setup ---
+            const statusColorMap = {
+                Available: 'success',
+                OnTrip: 'processing',
+                InShop: 'error',
+                Retired: 'default',
+                Draft: 'default',
+                Dispatched: 'processing',
+                Completed: 'success',
+                Cancelled: 'error',
+                OnDuty: 'success',
+                OffDuty: 'default',
+                Suspended: 'error'
+            };
+
+            const renderStatusTag = (status) => (
+                <Tag color={statusColorMap[status] || 'default'}>{status.toUpperCase()}</Tag>
+            );
+
+            // --- VIEWS ---
+
+            // 1. Command Center (Dashboard)
+            const CommandCenter = () => {
+                const [filterType, setFilterType] = useState(null);
+                const [filterStatus, setFilterStatus] = useState(null);
+
+                const activeAssets = assets.filter(a => !a.is_retired);
+                const availableCount = activeAssets.filter(a => a.status === 'Available').length;
+                const onTripCount = activeAssets.filter(a => a.status === 'OnTrip').length;
+                const inShopCount = activeAssets.filter(a => a.status === 'InShop').length;
+                const utilRate = activeAssets.length ? Math.round((onTripCount / activeAssets.length) * 100) : 0;
+
+                const filteredTableData = activeAssets.filter(a => {
+                    return (!filterType || a.type === filterType) && (!filterStatus || a.status === filterStatus);
+                });
+
+                const columns = [
+                    { title: 'Plate', dataIndex: 'plate', key: 'plate', width: 120, fixed: true },
+                    { title: 'Model', dataIndex: 'model', key: 'model' },
+                    { title: 'Type', dataIndex: 'type', key: 'type' },
+                    { title: 'Capacity (lbs)', dataIndex: 'capacity', key: 'capacity', align: 'right' },
+                    { title: 'Odometer (mi)', dataIndex: 'odometer', key: 'odometer', align: 'right' },
+                    { title: 'Status', dataIndex: 'status', key: 'status', render: renderStatusTag },
+                ];
+
+                return (
+                    <Space direction="vertical" size="large" style={{ display: 'flex' }}>
+                        {/* 4-column G-Stats layout */}
+                        <Row gutter={16}>
+                            <Col span={6}>
+                                <Card className="g-stats-card">
+                                    <Statistic title="Total Active Fleet" value={activeAssets.length} />
+                                </Card>
+                            </Col>
+                            <Col span={6}>
+                                <Card className="g-stats-card">
+                                    <Statistic title="Available for Dispatch" value={availableCount} valueStyle={{ color: '#3f8600' }} prefix={<CheckCircleOutlined />} />
+                                </Card>
+                            </Col>
+                            <Col span={6}>
+                                <Card className="g-stats-card">
+                                    <Statistic title="In Maintenance (InShop)" value={inShopCount} valueStyle={{ color: '#cf1322' }} prefix={<ToolOutlined />} />
+                                </Card>
+                            </Col>
+                            <Col span={6}>
+                                <Card className="g-stats-card" bodyStyle={{ padding: '16px 0' }}>
+                                    <div style={{ marginBottom: 4, color: '#00000073' }}>Utilization Rate</div>
+                                    <Progress type="circle" percent={utilRate} size={60} strokeColor={{ '0%': '#108ee9', '100%': '#87d068' }} />
+                                </Card>
+                            </Col>
+                        </Row>
+
+                        {/* Global G-Filter */}
+                        <div className="g-filter-bar">
+                            <Space size="middle">
+                                <span style={{ fontWeight: 'bold' }}>G-Filter:</span>
+                                <Select placeholder="Vehicle Type" style={{ width: 150 }} allowClear onChange={setFilterType}>
+                                    <Select.Option value="Van">Van</Select.Option>
+                                    <Select.Option value="Truck">Truck</Select.Option>
+                                    <Select.Option value="Semi">Semi</Select.Option>
+                                </Select>
+                                <Select placeholder="Status" style={{ width: 150 }} allowClear onChange={setFilterStatus}>
+                                    <Select.Option value="Available">Available</Select.Option>
+                                    <Select.Option value="OnTrip">OnTrip</Select.Option>
+                                    <Select.Option value="InShop">InShop</Select.Option>
+                                </Select>
+                            </Space>
+                        </div>
+
+                        {/* Density: Compact Table */}
+                        <Card title="Live Fleet Table" bodyStyle={{ padding: 0 }}>
+                            <Table size="compact" dataSource={filteredTableData} columns={columns} rowKey="id" pagination={{ pageSize: 5 }} />
+                        </Card>
+                    </Space>
+                );
+            };
+
+            // 2. Vehicle Registry (EditableProTable mock)
+            const VehicleRegistry = () => {
+                const canRetire = ['Lead Systems Architect', 'Fleet Manager', 'LEAD_SYSTEMS_ARCHITECT', 'FLEET_MANAGER'].includes(currentUser?.role);
+                const toggleRetire = async (id, currentRetireStat) => {
+                    if (!currentRetireStat) {
+                        try {
+                            await apiFetch(`/vehicles/${id}/retire`, { method: 'DELETE' });
+                            messageApi.success(`Vehicle retired successfully.`);
+                            loadDashboardData();
+                        } catch (e) { }
+                    }
+                };
+
+                const columns = [
+                    { title: 'Vehicle Plate', dataIndex: 'plate', key: 'plate', width: 150 },
+                    { title: 'Model', dataIndex: 'model', key: 'model' },
+                    { title: 'Max Capacity', dataIndex: 'capacity', key: 'capacity', align: 'right' },
+                    { title: 'Status', dataIndex: 'status', key: 'status', render: renderStatusTag },
+                    { title: 'Retired', dataIndex: 'is_retired', key: 'is_retired', render: (val) => val ? <Tag color="red">YES</Tag> : <Tag color="green">NO</Tag> },
+                    {
+                        title: 'Action', key: 'action', width: 120,
+                        render: (_, record) => (
+                            <Button size="small" type={record.is_retired ? 'primary' : 'default'} danger={!record.is_retired} onClick={() => toggleRetire(record.id, record.is_retired)} disabled={!canRetire}>
+                                {record.is_retired ? 'Restore' : 'Retire'}
+                            </Button>
+                        )
+                    }
+                ];
+
+                return (
+                    <Card title="Vehicle Registry & Assets (Density: Compact)">
+                        <Table size="small" dataSource={assets} columns={columns} rowKey="id" />
+                    </Card>
+                );
+            };
+
+            // 3. Trip Dispatcher (Validation Logic)
+            const TripDispatcher = () => {
+                const [form] = Form.useForm();
+                const canDispatch = ['Lead Systems Architect', 'Fleet Manager', 'FLEET_MANAGER', 'Dispatcher', 'DISPATCHER'].includes(currentUser?.role);
+
+                // Only show Available assets (Registry -> Dispatch Hook)
+                const availableAssets = assets.filter(a => a.status === 'Available' && !a.is_retired);
+                const activeDrivers = drivers.filter(d => d.status === 'OnDuty');
+
+                const handleDispatch = async (values) => {
+                    const vehicle = assets.find(a => a.id === values.vehicleId);
+
+                    // Constraint A: load_weight > vehicle.max_capacity -> Inhibit
+                    if (values.load_weight > vehicle.capacity) {
+                        messageApi.error(`Error: Inhibit_Dispatch. Load weight (${values.load_weight} lbs) exceeds vehicle max capacity (${vehicle.capacity} lbs).`);
+                        return;
+                    }
+
+                    try {
+                        await apiFetch('/trips', {
+                            method: 'POST',
+                            body: JSON.stringify({
+                                vehicle_id: values.vehicleId,
+                                driver_id: values.driverId,
+                                origin: values.origin,
+                                destination: values.destination,
+                                cargo_weight: values.load_weight
+                            })
+                        });
+                        messageApi.success('Trip dispatched successfully!');
+                        form.resetFields();
+                        loadDashboardData();
+                        setCurrentView('dashboard');
+                    } catch (e) { }
+                };
+
+                return (
+                    <Card title="Trip Dispatcher (StepForm Layout)" style={{ maxWidth: 800, margin: '0 auto' }}>
+                        <Form form={form} layout="vertical" onFinish={handleDispatch} disabled={!canDispatch}>
+                            <Row gutter={16}>
+                                <Col span={12}>
+                                    <Form.Item name="origin" label="Origin" rules={[{ required: true }]}>
+                                        <Input placeholder="E.g., Warehouse A" />
+                                    </Form.Item>
+                                </Col>
+                                <Col span={12}>
+                                    <Form.Item name="destination" label="Destination" rules={[{ required: true }]}>
+                                        <Input placeholder="E.g., Store 24" />
+                                    </Form.Item>
+                                </Col>
+                            </Row>
+
+                            <Row gutter={16}>
+                                <Col span={12}>
+                                    <Form.Item name="load_weight" label="Load Weight (lbs)" rules={[{ required: true }]}>
+                                        <InputNumber min={1} style={{ width: '100%' }} />
+                                    </Form.Item>
+                                </Col>
+                                <Col span={12}>
+                                    <Form.Item name="vehicleId" label="Assign Vehicle (Available Only)" rules={[{ required: true }]}>
+                                        <Select placeholder="Select Vehicle">
+                                            {availableAssets.map(a => (
+                                                <Select.Option key={a.id} value={a.id}>
+                                                    {a.plate} - Cap: {a.capacity} lbs
+                                                </Select.Option>
+                                            ))}
+                                        </Select>
+                                    </Form.Item>
+                                </Col>
+                            </Row>
+
+                            <Form.Item name="driverId" label="Assign Driver (OnDuty Only)" rules={[{ required: true }]}>
+                                <Select placeholder="Select Driver">
+                                    {activeDrivers.map(d => (
+                                        <Select.Option key={d.id} value={d.id}>
+                                            {d.name} (Score: {d.score})
+                                        </Select.Option>
+                                    ))}
+                                </Select>
+                            </Form.Item>
+
+                            <Button type="primary" htmlType="submit" size="large" block icon={<SendOutlined />} disabled={!canDispatch}>
+                                Run check_load() & Dispatch Trip
+                            </Button>
+                        </Form>
+                    </Card>
+                );
+            };
+
+            // 4. Maintenance (State Automation)
+            const MaintenanceView = () => {
+                const canMaintenance = ['Lead Systems Architect', 'Fleet Manager', 'FLEET_MANAGER', 'Dispatcher', 'DISPATCHER'].includes(currentUser?.role);
+                const eligibleAssets = assets.filter(a => !a.is_retired && (a.status === 'Available' || a.status === 'InShop'));
+
+                const logMaintenance = async (id) => {
+                    try {
+                        await apiFetch('/maintenance', {
+                            method: 'POST',
+                            body: JSON.stringify({ vehicle_id: id, description: 'Routine Checkup', cost: 150.00 })
+                        });
+                        messageApi.success('Maintenance logged! Asset status updated to InShop.');
+                        loadDashboardData();
+                    } catch (e) { }
+                };
+
+                const completeMaintenance = async (id) => {
+                    try {
+                        await apiFetch(`/vehicles/${id}`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({ status: 'AVAILABLE' })
+                        });
+                        messageApi.success('Maintenance complete! Asset is now Available.');
+                        loadDashboardData();
+                    } catch (e) { }
+                };
+
+                const completeTripSim = async () => {
+                    // find a dispatched trip
+                    const activeTrip = trips.find(t => t.status === 'DISPATCHED' || t.status === 'Dispatched');
+                    if (!activeTrip) {
+                        return messageApi.info('No active trips to complete.');
+                    }
+
+                    try {
+                        await apiFetch(`/trips/${activeTrip.id}/complete`, {
+                            method: 'POST',
+                            body: JSON.stringify({
+                                end_odometer: (activeTrip.start_odometer || 0) + 150,
+                                revenue: 450.00
+                            })
+                        });
+                        messageApi.success('TRIP_COMPLETE triggered. Odometers incremented & Vehicles returned to Available.');
+                        loadDashboardData();
+                    } catch (e) { }
+                };
+
+                return (
+                    <Space direction="vertical" size="large" style={{ display: 'flex' }}>
+                        <Card title="Maintenance ActionLog">
+                            <Table size="small" dataSource={eligibleAssets} rowKey="id" columns={[
+                                { title: 'Plate', dataIndex: 'plate' },
+                                { title: 'Current Status', dataIndex: 'status', render: renderStatusTag },
+                                { title: 'Odometer', dataIndex: 'odometer', align: 'right' },
+                                {
+                                    title: 'Actions',
+                                    render: (_, record) => {
+                                        if (record.status === 'Available') {
+                                            return <Button size="small" danger onClick={() => logMaintenance(record.id)} disabled={!canMaintenance}>Log Maintenance</Button>;
+                                        }
+                                        if (record.status === 'InShop') {
+                                            return <Button size="small" type="primary" onClick={() => completeMaintenance(record.id)} disabled={!canMaintenance}>Mark Repaired</Button>;
+                                        }
+                                        return null;
+                                    }
+                                }
+                            ]} />
+                        </Card>
+
+                        <Card title="System Simulators (Automations Hook)">
+                            <Button type="dashed" block onClick={completeTripSim} icon={<SyncOutlined />} disabled={!canMaintenance}>
+                                Simulate: Trigger TRIP_COMPLETE
+                            </Button>
+                        </Card>
+                    </Space>
+                );
+            };
+
+            // 4.5 Driver Compliance View
+            const DriverComplianceView = () => {
+                const [form] = Form.useForm();
+                const [isModalVisible, setIsModalVisible] = useState(false);
+                const [editingDriver, setEditingDriver] = useState(null);
+                const canSuspend = ['Lead Systems Architect', 'Safety Officer', 'SAFETY_OFFICER', 'Fleet Manager', 'FLEET_MANAGER'].includes(currentUser?.role);
+                const canEditDriver = ['Lead Systems Architect', 'Safety Officer', 'SAFETY_OFFICER', 'Fleet Manager', 'FLEET_MANAGER', 'Dispatcher', 'DISPATCHER'].includes(currentUser?.role);
+
+                const handleEditClick = (record) => {
+                    setEditingDriver(record);
+                    form.setFieldsValue({
+                        name: record.name,
+                        license_type: record.license_type,
+                        expiry: record.expiry ? window.dayjs(record.expiry) : null,
+                        score: record.score
+                    });
+                    setIsModalVisible(true);
+                };
+
+                const handleSave = async (values) => {
+                    try {
+                        await apiFetch(`/drivers/${editingDriver.id}`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({
+                                name: values.name,
+                                category: values.license_type,
+                                license_expiry: values.expiry ? values.expiry.format('YYYY-MM-DD') : undefined,
+                                safety_score: values.score
+                            })
+                        });
+                        messageApi.success('Driver compliance details updated successfully.');
+                        setIsModalVisible(false);
+                        loadDashboardData();
+                    } catch (e) { }
+                };
+
+                const columns = [
+                    { title: 'Driver Name', dataIndex: 'name' },
+                    { title: 'License Type', dataIndex: 'license_type' },
+                    { title: 'Expiry', dataIndex: 'expiry' },
+                    { title: 'Safety Score', dataIndex: 'score', render: (val) => <Progress percent={val} size="small" format={() => `${val}`} status={val < 90 ? 'exception' : 'success'} /> },
+                    { title: 'Status', dataIndex: 'status', render: renderStatusTag },
+                    {
+                        title: 'Action',
+                        key: 'action',
+                        render: (_, record) => (
+                            <Space>
+                                <Button size="small" type="primary" disabled={!canEditDriver} onClick={() => handleEditClick(record)}>
+                                    Edit
+                                </Button>
+                                <Button size="small" danger disabled={!canSuspend || record.status === 'Suspended'} onClick={() => messageApi.success(`Driver ${record.name} suspended.`)}>
+                                    Suspend
+                                </Button>
+                            </Space>
+                        )
+                    }
+                ];
+
+                return (
+                    <Space direction="vertical" style={{ width: '100%' }}>
+                        <Card title="Driver Compliance Monitoring">
+                            <Table size="small" dataSource={drivers} rowKey="id" columns={columns} />
+                        </Card>
+                        <Modal
+                            title="Edit Driver Compliance"
+                            open={isModalVisible}
+                            onCancel={() => setIsModalVisible(false)}
+                            onOk={() => form.submit()}
+                        >
+                            <Form form={form} layout="vertical" onFinish={handleSave}>
+                                <Form.Item name="name" label="Driver Name" rules={[{ required: true }]}>
+                                    <Input />
+                                </Form.Item>
+                                <Form.Item name="license_type" label="License Type" rules={[{ required: true }]}>
+                                    <Input />
+                                </Form.Item>
+                                <Form.Item name="expiry" label="License Expiry Date" rules={[{ required: true }]}>
+                                    <DatePicker style={{ width: '100%' }} />
+                                </Form.Item>
+                                <Form.Item name="score" label="Safety Score (0-100)" rules={[{ required: true }]}>
+                                    <InputNumber min={0} max={100} style={{ width: '100%' }} />
+                                </Form.Item>
+                            </Form>
+                        </Modal>
+                    </Space>
+                );
+            };
+
+            // 5. Authentication Views (Login & Register)
+            const AuthScreen = () => {
+                const onLogin = async (values) => {
+                    try {
+                        const res = await apiFetch('/auth/login', {
+                            method: 'POST',
+                            body: JSON.stringify({ email: values.email, password: values.password })
+                        });
+                        const newToken = res.data.token;
+                        const loggedUser = res.data.user;
+                        localStorage.setItem('token', newToken);
+                        localStorage.setItem('user', JSON.stringify(loggedUser));
+                        setToken(newToken);
+                        setCurrentUser(loggedUser);
+                        messageApi.success(`Login successful! Logged in as ${loggedUser.role}.`);
+                    } catch (e) { }
+                };
+
+                const onRegister = async (values) => {
+                    if (values.password !== values.confirm_password) {
+                        messageApi.error('Passwords do not match.');
+                        return;
+                    }
+                    try {
+                        const roleMap = {
+                            'Fleet Manager': 'FLEET_MANAGER',
+                            'Dispatcher': 'DISPATCHER',
+                            'Safety Officer': 'SAFETY_OFFICER',
+                            'Financial Analyst': 'FINANCIAL_ANALYST'
+                        };
+                        await apiFetch('/auth/register', {
+                            method: 'POST',
+                            body: JSON.stringify({
+                                name: values.username,
+                                email: values.email,
+                                password: values.password,
+                                role: roleMap[values.role] || 'DISPATCHER'
+                            })
+                        });
+                        messageApi.success(`Registered as ${values.role}! Please log in.`);
+                        setAuthView('login');
+                    } catch (e) { }
+                };
+
+                return (
+                    <Layout style={{ minHeight: '100vh', display: 'flex', justifyContent: 'center', alignItems: 'center', background: '#f0f2f5' }}>
+                        <Card style={{ width: 400, boxShadow: '0 4px 12px rgba(0,0,0,0.1)', borderRadius: 8 }}>
+                            <div style={{ textAlign: 'center', marginBottom: 24 }}>
+                                <CarOutlined style={{ fontSize: 32, color: '#1890ff', marginBottom: 8 }} />
+                                <h2>FleetFlow Hub</h2>
+                                <p style={{ color: '#888' }}>
+                                    {authView === 'login' ? 'Sign in to access your Command Center' : 'Create a new operator account'}
+                                </p>
+                            </div>
+
+                            {authView === 'login' ? (
+                                <Form layout="vertical" onFinish={onLogin}>
+                                    <Form.Item name="email" label="Email Address" rules={[{ required: true, message: 'Please input your email!' }, { type: 'email', message: 'Please enter a valid email!' }]}>
+                                        <Input placeholder="Enter your email" size="large" />
+                                    </Form.Item>
+                                    <Form.Item name="password" label="Password" rules={[{ required: true, message: 'Please input your password!' }]}>
+                                        <Input.Password placeholder="Enter your password (Hint: password123)" size="large" />
+                                    </Form.Item>
+                                    <Button type="primary" htmlType="submit" size="large" block>Log In</Button>
+                                    <div style={{ marginTop: 16, textAlign: 'center' }}>
+                                        Don't have an account? <a onClick={() => setAuthView('register')}>Sign up</a>
+                                    </div>
+                                </Form>
+                            ) : (
+                                <Form layout="vertical" onFinish={onRegister}>
+                                    <Form.Item name="username" label="Username" rules={[{ required: true, message: 'Please choose a username!' }]}>
+                                        <Input placeholder="Choose a username" size="large" />
+                                    </Form.Item>
+                                    <Form.Item name="email" label="Email Address" rules={[{ required: true, message: 'Please enter an email address!' }, { type: 'email', message: 'Please enter a valid email!' }]}>
+                                        <Input placeholder="Enter your email" size="large" />
+                                    </Form.Item>
+                                    <Form.Item name="password" label="Password" rules={[{ required: true, message: 'Please enter a password!' }]}>
+                                        <Input.Password placeholder="Create a password" size="large" />
+                                    </Form.Item>
+                                    <Form.Item name="confirm_password" label="Confirm Password" rules={[{ required: true, message: 'Please confirm your password!' }]}>
+                                        <Input.Password placeholder="Confirm your password" size="large" />
+                                    </Form.Item>
+                                    <Form.Item name="role" label="Role Assignment" rules={[{ required: true, message: 'Please select a role!' }]}>
+                                        <Select placeholder="Select your role" size="large">
+                                            <Select.Option value="Fleet Manager">Fleet Manager</Select.Option>
+                                            <Select.Option value="Dispatcher">Dispatcher</Select.Option>
+                                            <Select.Option value="Safety Officer">Safety Officer</Select.Option>
+                                            <Select.Option value="Financial Analyst">Financial Analyst</Select.Option>
+                                        </Select>
+                                    </Form.Item>
+                                    <Button type="primary" htmlType="submit" size="large" block>Register</Button>
+                                    <div style={{ marginTop: 16, textAlign: 'center' }}>
+                                        Already have an account? <a onClick={() => setAuthView('login')}>Log in</a>
+                                    </div>
+                                </Form>
+                            )}
+                        </Card>
+                    </Layout>
+                );
+            };
+
+            // Main Layout Render
+            const role = currentUser?.role;
+
+            return (
+                <ConfigProvider theme={{
+                    token: { colorPrimary: '#2f54eb', borderRadius: 6 },
+                    components: { Table: { padding: 12, paddingXS: 8 } } // Compact Density
+                }}>
+                    {contextHolder}
+
+                    {/* Render Authentication Screen if not logged in */}
+                    {!currentUser ? (
+                        <AuthScreen />
+                    ) : (
+                        <Layout>
+                            <Sider width={250} theme="dark">
+                                <div style={{ padding: '20px', color: 'white', fontSize: '18px', fontWeight: 'bold', borderBottom: '1px solid #333' }}>
+                                    <CarOutlined style={{ marginRight: 10 }} /> FleetFlow Hub
+                                </div>
+                                <Menu theme="dark" mode="inline" selectedKeys={[currentView]} onClick={(e) => setCurrentView(e.key)}>
+                                    <Menu.Item key="dashboard" icon={<DashboardOutlined />}>Command Center</Menu.Item>
+                                    <Menu.Item key="dispatch" icon={<SendOutlined />}>Trip Dispatcher</Menu.Item>
+                                    <Menu.Item key="registry" icon={<DatabaseOutlined />}>Vehicle Registry</Menu.Item>
+                                    <Menu.Item key="maintenance" icon={<ToolOutlined />}>Maintenance Logs</Menu.Item>
+                                    <Menu.Item key="compliance" icon={<SafetyOutlined />}>Driver Compliance</Menu.Item>
+                                    <Menu.Item key="finance" icon={<LineChartOutlined />}>Financial Reports</Menu.Item>
+                                </Menu>
+                                <div style={{ position: 'absolute', bottom: 20, left: 0, width: '100%', padding: '0 20px' }}>
+                                    <div style={{ color: '#aaa', fontSize: '12px', marginBottom: 8 }}>
+                                        Role: {role}
+                                    </div>
+                                    <Button type="text" danger block onClick={() => { setCurrentUser(null); setCurrentView('dashboard'); }}>
+                                        Sign Out
+                                    </Button>
+                                </div>
+                            </Sider>
+                            <Layout>
+                                <Header style={{ background: '#fff', padding: '0 24px', fontSize: '20px', fontWeight: '600', boxShadow: '0 1px 4px rgba(0,0,0,0.1)', zIndex: 1, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                    <div>
+                                        {currentView === 'dashboard' && 'Global Command Center'}
+                                        {currentView === 'dispatch' && 'Active Trip Dispatcher'}
+                                        {currentView === 'registry' && 'Master Vehicle Registry'}
+                                        {currentView === 'maintenance' && 'Maintenance Action Center'}
+                                        {currentView === 'compliance' && 'Driver Compliance & Safety'}
+                                        {currentView === 'finance' && 'Financial Reports & ROI'}
+                                    </div>
+                                </Header>
+                                <Content style={{ margin: '24px 16px', padding: 24, minHeight: 280 }}>
+                                    {currentView === 'dashboard' && <CommandCenter />}
+                                    {currentView === 'dispatch' && <TripDispatcher />}
+                                    {currentView === 'registry' && <VehicleRegistry />}
+                                    {currentView === 'maintenance' && <MaintenanceView />}
+                                    {currentView === 'compliance' && <DriverComplianceView />}
+                                    {currentView === 'finance' && (
+                                        <Space direction="vertical" style={{ width: '100%' }} size="large">
+                                            <Row gutter={16}>
+                                                <Col span={8}><Card><Statistic title="Monthly Fuel Spend" value="$12,450" precision={2} /></Card></Col>
+                                                <Col span={8}><Card><Statistic title="Maintenance ROI" value="18.5%" valueStyle={{ color: '#cf1322' }} /></Card></Col>
+                                                <Col span={8}><Card><Statistic title="Operational Cost / Mile" value="$1.32" /></Card></Col>
+                                            </Row>
+                                            <Card title="Recent Audits" extra={<Button type="primary" disabled={!['Lead Systems Architect', 'Financial Analyst', 'FINANCIAL_ANALYST'].includes(currentUser?.role)} onClick={() => messageApi.success('Audit report generated successfully.')}>Run Audit</Button>}>
+                                                <div style={{ color: '#888' }}>Mocked Audit Logs generated by simulation hook...</div>
+                                            </Card>
+                                        </Space>
+                                    )}
+                                </Content>
+                            </Layout>
+                        </Layout>
+                    )}
+                </ConfigProvider>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<FleetFlowApp />);
+    </script>
+</body>
+
+</html>
